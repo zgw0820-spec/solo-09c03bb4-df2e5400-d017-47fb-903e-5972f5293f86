@@ -1,13 +1,15 @@
-# Single image for both the local HTTPS/HTTP2 origin and the pull proxy.
+# Single image for the local HTTPS/HTTP2 origin, the pull proxy + shared npm
+# registry (/registry), and the one-shot selftest/demo runners.
 # TLS material (demo CA + server cert with both repo domains in SAN) is
 # generated at build time into /app/certs so `docker compose up` is one command.
 FROM node:22-bookworm-slim
 
 WORKDIR /app
 
-# openssl for scripts/gen-certs.sh; ca-certificates for good measure.
+# openssl for scripts/gen-certs.sh; curl for scripts/registry-demo.sh inside the
+# optional registry-demo one-shot service; ca-certificates for good measure.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends openssl ca-certificates \
+    && apt-get install -y --no-install-recommends openssl ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 
 # Zero npm dependencies (Node built-ins only), but keep package.json for metadata.
@@ -16,7 +18,8 @@ COPY scripts ./scripts
 COPY src ./src
 COPY data ./data
 
-RUN chmod +x scripts/gen-certs.sh scripts/demo.sh scripts/run-local-selftest.sh 2>/dev/null || true \
+RUN chmod +x scripts/gen-certs.sh scripts/demo.sh scripts/run-local-selftest.sh \
+    scripts/registry-demo.sh scripts/run-registry-local.sh 2>/dev/null || true \
     && CERT_DIR=/app/certs bash scripts/gen-certs.sh
 
 ENV CERT_DIR=/app/certs \

@@ -1,10 +1,17 @@
-# pkg-pull HTTP/2 demo stack.
+# pkg-pull HTTP/2 demo stack + shared read-only npm registry.
 #
-#   docker compose up -d --build      # start origin + proxy
-#   ./scripts/demo.sh                 # curl the three scenarios (host)
-#   docker compose run --rm tester   # full assertion suite inside the network
+#   docker compose up -d --build            # start origin + proxy (+ /registry)
+#   ./scripts/demo.sh                       # HTTP/2 pool scenarios (host)
+#   ./scripts/registry-demo.sh              # npm registry: install/conflict/
+#                                           # old-pinned-link-after-swap/503
+#   docker compose run --rm tester           # full HTTP/2 pool assertion suite
+#   docker compose run --rm registry-tester  # 67 registry assertions + real npm
+#   docker compose run --rm registry-demo  # run registry-demo.sh inside network
 #   docker compose logs -f proxy origin
 #   docker compose down -v
+#
+# The proxy serves the shared npm registry at https://proxy:8080/registry
+# (host: https://127.0.0.1:18080/registry) — ONE address aggregating both repos.
 #
 # The origin service owns two Docker DNS aliases (repo-a.internal /
 # repo-b.internal) on the shared network and presents ONE certificate whose
@@ -28,6 +35,12 @@ services:
       CA_FILE: "/app/certs/ca.pem"
     ports:
       - "18443:8443" # optional direct inspection of the origin
+    volumes:
+      # Bind the host fixture tree so scripts/registry-demo.sh (host or the
+      # registry-demo service) can simulate a source-side package replacement
+      # and manifest corruption; the origin then serves the changed files.
+      # Read-only for the origin itself (it only ever GETs/reads files).
+      - ./data:/app/data:ro
     networks:
       pkgnet:
         aliases:
@@ -88,6 +101,48 @@ services:
       BASE_URL: "https://proxy:8080"
       CA_FILE: "/app/certs/ca.pem"
       EXPECT_BUSY_DELAY_MS: "250"
+    networks:
+      pkgnet:
+
+  # Registry assertion suite (67 checks incl. real `npm install` inside the
+  # network with the image CA). Filesystem manifest-fault phase is host-only
+  # (REGISTRY_FAULT_FS unset here).
+  registry-tester:
+    image: pkg-pull-demo-app:latest
+    build: .
+    command: ["node", "scripts/registry-selftest.mjs"]
+    profiles: ["test"]
+    depends_on:
+      proxy:
+        condition: service_healthy
+      origin:
+        condition: service_healthy
+    environment:
+      BASE_URL: "https://proxy:8080"
+      CA_FILE: "/app/certs/ca.pem"
+      REGISTRY_MAX_PACKAGE_BYTES: "8388608"
+    networks:
+      pkgnet:
+
+  # Human-facing registry demo INSIDE the compose network. It mutates the
+  # bind-mounted ./data (replacement + manifest fault) so the origin (which
+  # mounts the same host tree read-only) observes every swap.
+  registry-demo:
+    image: pkg-pull-demo-app:latest
+    build: .
+    command: ["bash", "scripts/registry-demo.sh"]
+    profiles: ["demo"]
+    depends_on:
+      proxy:
+        condition: service_healthy
+      origin:
+        condition: service_healthy
+    environment:
+      BASE_URL: "https://proxy:8080/registry"
+      CA_FILE: "/app/certs/ca.pem"
+      WORK_DIR: "/app/test-output/registry-demo"
+    volumes:
+      - ./data:/app/data
     networks:
       pkgnet:
 

@@ -1,10 +1,23 @@
-# pkg-pull — HTTP/2 只读回源代理（两个内网包库）
+# pkg-pull — 双内网包库的 HTTP/2 只读回源代理 + 共用只读 npm registry
 
-用 Node.js（仅内置模块，**零依赖**）实现的 HTTP/2 只读回源 API，附带一个本地
-HTTPS/HTTP2 源站，模拟两个内网包库 `repo-a.internal` / `repo-b.internal`。
-连接池实现了「合格连接优先复用 → 跨域名 DNS + TLS 证书 SAN 双闸门 → 421 专用
-SNI 连接重试一次 → 原连接按域名避让」的完整策略，且**握手中 + 已建连接合计
-最多 2 条**。
+用 Node.js（仅内置模块，**零依赖**）实现两部分能力，共用同一个 HTTPS/HTTP2 前端
+（`src/proxy.js`，同一端口同时支持 HTTP/2 与 HTTP/1.1，后者供真实 `npm` 使用）：
+
+1. **HTTP/2 只读回源 API**（基线能力，保持不变）：本地 HTTPS/HTTP2 源站模拟两个
+   内网包库 `repo-a.internal` / `repo-b.internal`，连接池实现「合格连接优先复用
+   → 跨域名 DNS + TLS 证书 SAN 双闸门 → 421 专用 SNI 连接重试一次 → 原连接按域名
+   避让」，且**握手中 + 已建连接合计最多 2 条**。原取件 API `/api/v1/pull/...`
+   与 `/pull/...` 完全照常使用（68 项断言 + 15 项演示核对仍全绿）。
+2. **共用只读 npm registry（本次新增，`src/registry.js`，前缀 `/registry`）**：
+   构建机只需配置**一个地址** `https://<前端>:18080/registry/`（容器网络内为
+   `https://proxy:8080/registry/`）。索引实时读取两库的 `manifest.json`，只列其中
+   的 `.tgz`；支持无作用域包的**精确版本安装**；单包上限 **8 MiB**；同名同版且
+   SHA-256 相同的条目跨库**合为一条**；摘要不同的版本**从可装列表移除**并在索引回包
+   列出冲突库与摘要（其他版本照常可装）；任一清单不可读/不可解析时索引返回
+   **503 `source_unavailable`（源站不可用）**；每个 tarball 链接都**绑定包库与摘要**
+   （`/registry/tarball/<repo>/<sha256>/<file>.tgz`），交付前校验字节摘要，源站换包后
+   旧链接绝不会交付新包——摘要不符明确返回 **409 `PINNED_DIGEST_MISMATCH`**，文件
+   消失返回 404，超限返回 413。
 
 ```
                          客户端 (curl / scripts/demo.sh / scripts/selftest.mjs)
@@ -68,6 +81,118 @@ docker compose logs -f proxy
 docker compose down -v
 ```
 
+## 共享只读 npm registry（`/registry`，本次新增）
+
+前端 `proxy` 在原有 HTTP/2 回源 API 之外，同一端口（Compose 发布 `18080`）提供
+npm registry 兼容路由。**两个包库被聚合成一个地址**，构建机不再需要分别配置。
+
+### 一条地址配置构建机
+
+宿主机上的构建机（Compose 启动后）：
+
+```bash
+# 私有 demo CA（Compose 在镜像内生成；从容器取出）：
+docker compose cp proxy:/app/certs/ca.pem certs/ca.pem
+npm config set registry https://127.0.0.1:18080/registry/
+npm config set cafile "$PWD/certs/ca.pem"     # 或仅演示：npm config set strict-ssl false
+
+mkdir -p /tmp/build-demo && cd /tmp/build-demo && npm init -y
+npm install alpha-core@1.2.0 common-utils@1.0.0 conflict-pkg@2.0.0
+```
+
+Compose 网络内的构建容器则用 `https://proxy:8080/registry/` +
+`cafile=/app/certs/ca.pem`（证书 SAN 含 `proxy`）。也可以在项目 `.npmrc` 里写
+`registry=.../registry/` 与 `cafile=...`（`scripts/registry-demo.sh` 就是这么做的）。
+
+> 前端为 `http2.createSecureServer({ allowHTTP1: true })`：HTTP/2 客户端（curl
+> `--http2`、自带 selftest、连接池回源）仍协商 h2；真实 `npm` 走 HTTP/1.1 over TLS，
+> 已用本机 npm 10.9.9 实测安装成功。
+
+### 路由与索引语义
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/registry/-/ping` | npm 风格探活 |
+| GET | `/registry/index` | **聚合索引回包**：`sources`、`installable[]`、`conflicts[]`、`counts`；每条可装项含绝对 `tarball` 与 `tarballPath`（绑定 repo+sha256） |
+| POST | `/registry/admin/reindex` | 立即重读两库 manifest 并重建索引（演示/换包后用） |
+| GET | `/registry/<name>` | npm packument（仅无作用域包；`versions` 只含可装版本；冲突版本放在 `x-conflicts`） |
+| GET | `/registry/<name>/<version>` | 版本文档；冲突版本返回 **404 `CONFLICTED_VERSION_NOT_INSTALLABLE`** 并带冲突明细 |
+| GET | `/registry/tarball/<repo:a\|b>/<64位sha256>/<file>.tgz` | **摘要固定**的 tarball 交付：经原回源池从指定库取件 → 8 MiB 上限 → 校验 SHA-256 等于链接摘要 → 200 返回；不符 **409**、文件缺失 **404**、超 8 MiB **413**、源站故障 **502** |
+
+索引规则（`src/registry.js` 的纯函数 `aggregateIndex`）：
+
+1. 每个仓库的 `manifest.json` 都经**原回源路径**（连接池 → origin `/files/manifest.json`）
+   实时读取；JSON 解析失败、结构缺 `packages`、tgz 条目字段非法、或取件非 200/传输失败，
+   都会让所有 registry 元数据请求返回 **503 `source_unavailable`**（`reason` 为
+   `manifest_parse_failed` / `manifest_invalid_shape` / `manifest_read_failed` /
+   `manifest_fetch_failed`，`details` 指明哪个库）。
+2. 只收录 `file` 以 `.tgz` 结尾且名字为合法**无作用域**包名的条目；`readme.txt` 等
+   非 tgz 一律不进索引（作用域名记入 `ignored`，本 registry 不服务）。
+3. 按 `name@version` 分组：所有出现的 SHA-256 相同 → 合并为一条，`merged=true`、
+   `repos/sources` 列出全部来源；tarball 链接确定性地绑定**仓库顺序中的第一个来源**
+   （a 先于 b）与其摘要。
+4. 摘要不同 → 生成 `conflicts[]`（含每个冲突库的 `repo/label/domain/file/sha256` 与
+   `distinctSha256`），该版本**不进 `installable`、不进 packument.versions、不进
+   dist-tags**；同名的其他版本照常可装。
+5. tarball 链接把仓库与摘要编码进路径；服务端每次交付都重新取当前文件并哈希校验，
+   因此「源站换包」后旧链接在摘要不符时被明确拒绝（409），绝不把新包当作旧包交付。
+
+### 内置演示夹具（`scripts/gen-fixtures.mjs` 生成，真实 ustar+gzip 包）
+
+| 包 | 位置 | 用途 |
+| --- | --- | --- |
+| `alpha-core@1.2.0` / `alpha-fat@1.2.0` | repo-a | 常规安装；alpha-fat 131 KiB 兼作繁忙压测 |
+| `beta-pkg@2.3.1` / `lib-vector@0.9.0` | repo-b | 证明一个地址覆盖两库 |
+| `common-utils@1.0.0` | **两库各一份字节完全相同的 tgz**（同 SHA-256 `16c36997…`） | 同名同版同摘要 → 合并为一条 |
+| `conflict-pkg@1.0.0` | 两库同名同版、**内容不同**（a=`ed66face…`，b=`526b20b0…`） | 同版摘要冲突 → 下架 + 索引列冲突 |
+| `conflict-pkg@2.0.0` | repo-a | 冲突包的其他版本，照常可装 |
+| `rotate-pkg@1.0.0` | repo-a（D1 标记 `ROTATE-PKG-V1-ORIGINAL-MARKER-D1`） | 换包演示：`scripts/replace-package.mjs` 生成 D2 新包并改 manifest |
+| `oversize-pkg@1.0.0` | repo-a，tgz ≈ 8.06 MiB | 超过 8 MiB 上限 → 固定链接返回 413 |
+
+### 一键试出三个关键流程（含 API 请求与真实 npm 安装）
+
+```bash
+# 有 Docker：
+docker compose up -d --build
+./scripts/registry-demo.sh                 # 自动探测 https://127.0.0.1:18080/registry
+# 或在 Compose 网络内运行同一演示（含容器内 npm 与数据卷换包）：
+docker compose run --rm registry-demo
+docker compose run --rm registry-tester  # 67 项断言（含真实 npm install 与 413/409/503）
+
+# 无 Docker（本仓库沙箱实测路径，Node >= 20）：
+npm run registry:local                    # = scripts/run-registry-local.sh
+```
+
+`scripts/registry-demo.sh` 每个阶段都有内置 PASS/FAIL 核对并以退出码反映结果，
+产物（索引 JSON、409 响应体、各 npm 项目与日志）保存在 `test-output/registry-demo/`。
+它会依次演示：
+
+1. **正常安装**：一个 `.npmrc` 指向 `/registry/`，`npm install` 5 个跨两库/合并/
+   其他版本的包，逐个核对解包内容标记与 `package-lock.json` 中的 `/registry/tarball/`
+   链接；
+2. **同版冲突**：索引显示 `conflict-pkg@1.0.0` 两个库的不同摘要且该版本不在可装列表；
+   `GET /registry/conflict-pkg/1.0.0` → 404 带冲突明细；`npm install conflict-pkg@1.0.0`
+   以 `ETARGET / No matching version` 失败；`conflict-pkg@2.0.0` 安装成功；
+3. **换包后访问旧链接**：先下载 D1 固定链接验证 200 且标记为 V1 →
+   `node scripts/replace-package.mjs --json` 把 repo-a 的同名包换成 D2 并更新
+   manifest → reindex 后新索引给出 D2 链接 → **再请求旧 D1 链接得到 409
+   `PINNED_DIGEST_MISMATCH`**（响应同时给出 `pinnedSha256` 与 `actualSha256`）→
+   新 D2 链接 200、哈希一致、`npm install rotate-pkg@1.0.0` 装到的是 V2 内容 →
+   重新生成夹具恢复 D1，旧链接再次 200 且字节一致；
+4. **清单不可用**：把 `data/repo-b/manifest.json` 写成坏 JSON → 索引 503
+   `manifest_parse_failed`；把清单改名移走 → 503 `manifest_read_failed`（源站 404）；
+   恢复后索引 200（脚本带备份与 EXIT 恢复，默认执行；`SKIP_MANIFEST_FAULT=1` 可跳过）。
+
+手工 API 示例：
+
+```bash
+curl --cacert certs/ca.pem -s https://127.0.0.1:18080/registry/index | jq '.counts, .conflicts'
+curl --cacert certs/ca.pem -s https://127.0.0.1:18080/registry/conflict-pkg | jq '.versions, .["x-conflicts"]'
+# 旧链接（把 <SHA> 换成索引里 rotate-pkg 的 D1 摘要）：
+curl --cacert certs/ca.pem -s -i \
+  https://127.0.0.1:18080/registry/tarball/a/<D1-SHA256>/rotate-pkg-1.0.0.tgz
+```
+
 ## 无 Docker 时的本地自测（本仓库已实测）
 
 沙箱/本机没有 Docker 时，用同一套源码直接跑（脚本会生成证书与夹具，并用
@@ -75,12 +200,18 @@ docker compose down -v
 则走 Docker 内嵌 DNS 的真实别名解析）：
 
 ```bash
-npm run local          # = scripts/run-local-selftest.sh
+npm run local           # 基线 HTTP/2 栈：scripts/run-local-selftest.sh（68 断言 + 15 核对）
+npm run registry:local  # 新增 npm registry：scripts/run-registry-local.sh（67 断言 + 41 演示核对）
 ```
 
-该脚本依次启动 `src/origin.js`（:8443）与 `src/proxy.js`（:8080），等待健康后
+`npm run local` 依次启动 `src/origin.js`（:8443）与 `src/proxy.js`（:8080），等待健康后
 运行 `scripts/selftest.mjs`（68 项断言）和 `scripts/demo.sh`（15 项核对），
 日志与输出保存在 `test-output/`，结束自动清理进程。
+
+`npm run registry:local` 用同一套源码与 host-map 缝启动栈（origin 延迟设 0 以加速），
+运行 `scripts/registry-selftest.mjs`（67 项：纯函数聚合/冲突/固定链接/8 MiB/503 故障 +
+真实 `npm install`）与 `scripts/registry-demo.sh`（41 项内置核对，覆盖三大关键流程），
+日志在 `test-output/registry-local/`。两套 harness 占用相同端口，需串行运行（各自结束会清理进程）。
 
 手动分步：
 
@@ -209,31 +340,51 @@ vhost 绑定」策略返回。本演示源站在正常模式下把两个同 IP�
 | `ORIGIN_DELAY_MS` | `0` | 源站响应前延迟（Compose/本地自测设 250ms） |
 | `ORIGIN_STRICT_SNI` | 未设 | `1` 时按 SNI 严格绑定 authority，自然产生 421 |
 | `PROXY_HOST_MAP` | 空 | 测试缝：`domain=ip,domain=ip` 同时驱动 DNS 判定与建连 lookup |
+| `REGISTRY_MAX_PACKAGE_BYTES` | `8388608`（8 MiB） | npm registry 单个 tarball 交付上限，超出返回 413 |
+
+前端 TLS 服务器固定 `allowHTTP1: true`，因此同一端口同时服务 HTTP/2（原有
+curl/selftest/回源客户端）与 HTTP/1.1（真实 npm）。registry 索引不做跨请求缓存：
+每次元数据请求都重读两份 manifest，保证清单故障/换包立即反映（`POST /registry/admin/reindex`
+仅用于显式触发一次重建并回传统计）。
 
 ## 目录结构
 
 ```
 src/config.js          配置、DNS/IP/证书 SAN 纯函数、文件名校验、host-map 解析缝
 src/pool.js            ConnectionPool：资格判定、槽位、上限、等待队列、421 避让/专用重试
-src/proxy.js           前端 HTTP/2 TLS API、路由、两次尝试编排、元数据回包
+src/registry.js        共享 npm registry：manifest 解析/聚合、合并-冲突规则、packument、
+                       repo+sha256 固定链接解析与交付校验、/registry 路由
+src/proxy.js           前端 TLS（h2+HTTP/1.1）API、路由、两次尝试编排、元数据回包、
+                       registry 路由挂载与 fetchOriginBuffer（复用回源池）
 src/origin.js          本地 HTTPS/HTTP2 包库源站（双域路由、421 注入、延迟/流设置）
 scripts/gen-certs.sh   生成演示 CA 与双域 SAN 服务器证书（Docker 构建时也执行）
-scripts/gen-fixtures.mjs  生成确定性夹具（含真实 ustar+gzip 包与校验和）
+scripts/fixture-util.mjs  确定性 ustar+gzip tar 写入器/哈希/随机 blob（夹具与换包共用）
+scripts/gen-fixtures.mjs  生成全部确定性夹具（基线 4 包 + 合并/冲突/换包/超限场景）
+scripts/replace-package.mjs  模拟源站换包：重建 rotate-pkg 新摘要并更新 manifest（--json）
 scripts/healthcheck.mjs Compose/本地健康检查
-scripts/selftest.mjs   68 项端到端断言（含纯函数单测）
-scripts/demo.sh        三场景 curl 演示 + 15 项内置核对
-scripts/run-local-selftest.sh  无 Docker 时一键起栈+自测+演示
-Dockerfile             单一镜像（origin/proxy/tester 共用，启动命令不同）
-docker-compose.yml     origin(双 DNS 别名)+proxy+tester(profile=test)
-data/repo-a|b/         两个包库的夹具文件
+scripts/selftest.mjs   基线 68 项端到端断言（含纯函数单测）
+scripts/demo.sh        基线三场景 curl 演示 + 15 项内置核对
+scripts/run-local-selftest.sh  无 Docker 时一键起基线栈+自测+演示
+scripts/registry-selftest.mjs  registry 67 项断言（纯逻辑+HTTP+真实 npm+清单故障）
+scripts/registry-demo.sh      registry 场景演示 + 41 项内置核对（安装/冲突/旧链接/503）
+scripts/run-registry-local.sh 无 Docker 时一键起 registry 栈+registry-selftest+registry-demo
+Dockerfile             单一镜像（origin/proxy/tester/registry-tester/registry-demo 共用）
+docker-compose.yml     origin(双别名+data 卷)+proxy+tester+registry-tester+registry-demo
+data/repo-a|b/         两个包库的 manifest 与夹具 tgz（含冲突/合并/换包/超限样本）
 ```
 
 ## 测试
 
-- `node scripts/selftest.mjs`：对运行中的栈断言三大场景与不变量（连接编号、
+- `node scripts/selftest.mjs`：对运行中的栈断言三大 HTTP/2 场景与不变量（连接编号、
   握手计数、上限采样、`[421,200]` 轨迹、避让状态、校验和、响应头、错误处理、
   纯函数闸门）。Compose 中用 `docker compose run --rm tester`。
-- `./scripts/demo.sh`：面向人的请求演示，末尾用 node 对关键不变量做 PASS/FAIL
+- `./scripts/demo.sh`：面向人的基线请求演示，末尾用 node 对关键不变量做 PASS/FAIL
   核对并以退出码反映结果。
-- 最近一次在本仓库沙箱（Node v22.23.4、无 Docker）的实测结果见
-  [`REPORT.md`](./REPORT.md)。
+- `node scripts/registry-selftest.mjs` / `docker compose run --rm registry-tester`：
+  registry 的 67 项断言——聚合纯逻辑（合并/冲突/过滤/URL 固定）、线上索引与
+  packument、固定链接 200/409/400/404/413、原 pull API 共存、**真实 `npm install`**
+  五个跨库包与冲突版本失败、（`REGISTRY_FAULT_FS=1` 主机模式）清单损坏/缺失 → 503。
+- `./scripts/registry-demo.sh` / `docker compose run --rm registry-demo`：
+  面向人的 registry 全流程演示，41 项内置核对，退出码反映结果。
+- 最近一次在本仓库沙箱（Node v22.23.4、npm 10.9.9、无 Docker）的实测结果见
+  [`REPORT.md`](./REPORT.md)：registry harness 67/67 + demo 41/41，基线回归 68/68 + 15/15。

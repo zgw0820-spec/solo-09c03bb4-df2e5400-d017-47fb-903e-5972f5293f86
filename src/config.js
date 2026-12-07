@@ -43,6 +43,11 @@ export const config = {
   maxStreamsPerConn: num('POOL_MAX_STREAMS_PER_CONN', 4),
   requestTimeoutMs: num('POOL_REQUEST_TIMEOUT_MS', 15000),
 
+  // Shared read-only npm registry (src/registry.js, served under /registry).
+  // Hard per-tarball cap mandated by the task: 8 MiB. The index is rebuilt on
+  // every request by reading both manifests (fail-closed when either is bad).
+  registryMaxPackageBytes: num('REGISTRY_MAX_PACKAGE_BYTES', 8 * 1024 * 1024),
+
   // Test seam: static host -> IP overrides for environments without the
   // Docker DNS aliases (e.g. this build sandbox). In Compose this is unset,
   // so real DNS resolution of repo-a.internal / repo-b.internal is used.

@@ -16,10 +16,40 @@
       "sha256": "bdf99509f0289018b0aa13e40516f68d9de7e5ebba6039e706491ef9ee5ad1d8"
     },
     {
+      "name": "common-utils",
+      "version": "1.0.0",
+      "file": "common-utils-1.0.0.tgz",
+      "sha256": "16c369975f758e5d3484a661011747d828fce5e8b69ddc09eee7783e45214f1e"
+    },
+    {
+      "name": "conflict-pkg",
+      "version": "1.0.0",
+      "file": "conflict-pkg-1.0.0.tgz",
+      "sha256": "ed66face56ba2e545d383bd75028f1f9e52d806a8396dce4097add32254ddfe9"
+    },
+    {
+      "name": "conflict-pkg",
+      "version": "2.0.0",
+      "file": "conflict-pkg-2.0.0.tgz",
+      "sha256": "1d807a267a57a7c38546b5dcf90e5e64d9aea2ead907520652cc7feb96bfd86c"
+    },
+    {
+      "name": "rotate-pkg",
+      "version": "1.0.0",
+      "file": "rotate-pkg-1.0.0.tgz",
+      "sha256": "648a5ebeb89aa0e499b7446b35ef6177e32dbc7c04142dc68660f7ed7c34cfa9"
+    },
+    {
+      "name": "oversize-pkg",
+      "version": "1.0.0",
+      "file": "oversize-pkg-1.0.0.tgz",
+      "sha256": "5788b165eb13e2390a33660975e94df6d8f31e2ffa7bd873633b71b1e4b30e4d"
+    },
+    {
       "name": "readme",
       "version": "0",
       "file": "readme.txt",
-      "sha256": "6fc8e231837b300f0a60a6c7aca279bbbf392bf77aeaa665f74a3cfcffe28a14"
+      "sha256": "a35feee557ad30a8a42af4a1e9a1e37935988311520094a45a06412d46f4157a"
     }
   ]
 }

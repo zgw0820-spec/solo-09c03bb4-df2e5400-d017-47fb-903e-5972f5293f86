@@ -2,60 +2,25 @@
 // Generate deterministic fixture "packages" for the two internal repos.
 // The .tgz files are real (ustar) gzip tar archives, so they can be inspected
 // with `tar tzf`. Idempotent: overwrites the data/ tree contents.
+//
+// Besides the original HTTP/2 proxy fixtures, this now generates the scenarios
+// required by the shared read-only npm registry:
+//   * common-utils@1.0.0  — byte-identical tgz in BOTH repos (same sha256 -> merge)
+//   * conflict-pkg@1.0.0  — same name+version in both repos, DIFFERENT content
+//                           (different sha256 -> version removed + conflict listed)
+//   * conflict-pkg@2.0.0  — installable other version of the conflicted package
+//   * rotate-pkg@1.0.0    — replacement target; scripts/replace-package.mjs swaps it
+//   * oversize-pkg@1.0.0  — ~8.06 MiB tgz (> 8 MiB registry cap -> 413)
 import fs from 'node:fs';
 import path from 'node:path';
-import zlib from 'node:zlib';
-import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { makeTarGz, deterministicBlob, sha256Buf, packageTar } from './fixture-util.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DATA = path.join(ROOT, 'data');
 
-function sha256(buf) {
-  return crypto.createHash('sha256').update(buf).digest('hex');
-}
-
-// Minimal ustar tar writer (single or multiple files) -> gzip Buffer.
-function makeTarGz(entries) {
-  const blocks = [];
-  for (const entry of entries) {
-    const name = Buffer.from(entry.name, 'utf8');
-    const content = Buffer.isBuffer(entry.content) ? entry.content : Buffer.from(entry.content, 'utf8');
-    const header = Buffer.alloc(512);
-    name.copy(header, 0, 0, Math.min(name.length, 100));
-    header.write('0000644\0', 100, 'ascii'); // mode
-    header.write('0000000\0', 108, 'ascii'); // uid
-    header.write('0000000\0', 116, 'ascii'); // gid
-    header.write(content.length.toString(8).padStart(11, '0') + '\0', 124, 'ascii'); // size
-    header.write('00000000000\0', 136, 'ascii'); // mtime (fixed deterministic)
-    header.write('        ', 148, 'ascii'); // checksum placeholder (8 spaces)
-    header.write('0', 156, 'ascii'); // typeflag: regular file
-    Buffer.from('ustar\0').copy(header, 257, 0, 6); // magic
-    Buffer.from('00').copy(header, 263, 0, 2); // version
-    header.write('pkgbuild', 265, 'utf8'); // uname
-    header.write('pkgbuild', 297, 'utf8'); // gname
-    let sum = 0;
-    for (const b of header) sum += b;
-    header.write(sum.toString(8).padStart(6, '0') + '\0 ', 148, 'ascii');
-    blocks.push(header);
-    blocks.push(content);
-    const pad = (512 - (content.length % 512)) % 512;
-    if (pad) blocks.push(Buffer.alloc(pad));
-  }
-  blocks.push(Buffer.alloc(1024)); // two zero blocks
-  return zlib.gzipSync(Buffer.concat(blocks));
-}
-
-// Deterministic pseudo-random bytes (LCG) so the fat package is stable.
-function deterministicBlob(size, seed) {
-  const out = Buffer.alloc(size);
-  let state = seed >>> 0;
-  for (let i = 0; i < size; i += 1) {
-    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
-    out[i] = (state >>> 16) & 0xff;
-  }
-  return out;
-}
+// Backwards-compatible local alias used by the manifest builders below.
+const sha256 = sha256Buf;
 
 function writeRepo(dir, files) {
   fs.mkdirSync(dir, { recursive: true });
@@ -76,6 +41,8 @@ const readmeA = [
   '',
   'This is a local fixture repository served by the demo HTTPS/HTTP2 origin.',
   'Files are read-only; the pull proxy only issues GET requests.',
+  '',
+  'It also backs the shared read-only npm registry at /registry (src/registry.js).',
 ].join('\n') + '\n';
 
 const readmeB = [
@@ -85,6 +52,8 @@ const readmeB = [
   '',
   'This is the second internal package repository, sharing the origin IP and',
   'the same TLS certificate SAN with repo-a.internal (connection coalescing).',
+  '',
+  'It also backs the shared read-only npm registry at /registry (src/registry.js).',
 ].join('\n') + '\n';
 
 const alphaCoreTar = makeTarGz([
@@ -128,6 +97,52 @@ const libVectorTar = makeTarGz([
   },
 ]);
 
+// --- npm registry cross-repo scenarios -------------------------------------
+
+// Identical bytes in BOTH repos -> same name@version + same sha256 -> merge.
+const commonUtilsTar = packageTar({
+  name: 'common-utils',
+  version: '1.0.0',
+  marker: 'COMMON-UTILS-SHARED-MARKER-9e21-merged',
+});
+
+// Same name+version, different payloads in the two repos -> digest conflict.
+const conflictPkgA1Tar = packageTar({
+  name: 'conflict-pkg',
+  version: '1.0.0',
+  marker: 'CONFLICT-PKG-1.0.0-A-MARKER-alpha-digest',
+});
+const conflictPkgB1Tar = packageTar({
+  name: 'conflict-pkg',
+  version: '1.0.0',
+  marker: 'CONFLICT-PKG-1.0.0-B-MARKER-beta-digest-different',
+});
+
+// A healthy other version of the conflicted package (only in repo-a).
+const conflictPkg2Tar = packageTar({
+  name: 'conflict-pkg',
+  version: '2.0.0',
+  marker: 'CONFLICT-PKG-2.0.0-OK-MARKER-installable',
+});
+
+// Replacement target: the demo captures the D1 pinned link, then
+// scripts/replace-package.mjs overwrites this artifact with a D2 build.
+const rotatePkgV1Tar = packageTar({
+  name: 'rotate-pkg',
+  version: '1.0.0',
+  marker: 'ROTATE-PKG-V1-ORIGINAL-MARKER-D1',
+});
+
+// Just over the 8 MiB tarball cap (8 MiB + 64 KiB of incompressible blob).
+const OVERSIZE_PAYLOAD = 8 * 1024 * 1024 + 64 * 1024;
+const oversizePkgTar = makeTarGz([
+  {
+    name: 'oversize-pkg-1.0.0/package.json',
+    content: JSON.stringify({ name: 'oversize-pkg', version: '1.0.0' }, null, 2) + '\n',
+  },
+  { name: 'oversize-pkg-1.0.0/big.bin', content: deterministicBlob(OVERSIZE_PAYLOAD, 0x000081be) },
+]);
+
 const dirA = path.join(DATA, 'repo-a');
 const dirB = path.join(DATA, 'repo-b');
 
@@ -135,11 +150,18 @@ writeRepo(dirA, {
   'readme.txt': readmeA,
   'alpha-core-1.2.0.tgz': alphaCoreTar,
   'alpha-fat-1.2.0.tgz': alphaFatTar,
+  'common-utils-1.0.0.tgz': commonUtilsTar,
+  'conflict-pkg-1.0.0.tgz': conflictPkgA1Tar,
+  'conflict-pkg-2.0.0.tgz': conflictPkg2Tar,
+  'rotate-pkg-1.0.0.tgz': rotatePkgV1Tar,
+  'oversize-pkg-1.0.0.tgz': oversizePkgTar,
 });
 writeRepo(dirB, {
   'readme.txt': readmeB,
   'beta-pkg-2.3.1.tgz': betaPkgTar,
   'lib-vector-0.9.0.tgz': libVectorTar,
+  'common-utils-1.0.0.tgz': commonUtilsTar, // byte-identical to repo-a copy
+  'conflict-pkg-1.0.0.tgz': conflictPkgB1Tar, // different bytes vs repo-a
 });
 
 // Manifests reference the generated artifacts with their real checksums.
@@ -150,6 +172,11 @@ const manifestA = {
   packages: [
     { name: 'alpha-core', version: '1.2.0', file: 'alpha-core-1.2.0.tgz', sha256: sha256(fs.readFileSync(path.join(dirA, 'alpha-core-1.2.0.tgz'))) },
     { name: 'alpha-fat', version: '1.2.0', file: 'alpha-fat-1.2.0.tgz', sha256: sha256(fs.readFileSync(path.join(dirA, 'alpha-fat-1.2.0.tgz'))) },
+    { name: 'common-utils', version: '1.0.0', file: 'common-utils-1.0.0.tgz', sha256: sha256(fs.readFileSync(path.join(dirA, 'common-utils-1.0.0.tgz'))) },
+    { name: 'conflict-pkg', version: '1.0.0', file: 'conflict-pkg-1.0.0.tgz', sha256: sha256(fs.readFileSync(path.join(dirA, 'conflict-pkg-1.0.0.tgz'))) },
+    { name: 'conflict-pkg', version: '2.0.0', file: 'conflict-pkg-2.0.0.tgz', sha256: sha256(fs.readFileSync(path.join(dirA, 'conflict-pkg-2.0.0.tgz'))) },
+    { name: 'rotate-pkg', version: '1.0.0', file: 'rotate-pkg-1.0.0.tgz', sha256: sha256(fs.readFileSync(path.join(dirA, 'rotate-pkg-1.0.0.tgz'))) },
+    { name: 'oversize-pkg', version: '1.0.0', file: 'oversize-pkg-1.0.0.tgz', sha256: sha256(fs.readFileSync(path.join(dirA, 'oversize-pkg-1.0.0.tgz'))) },
     { name: 'readme', version: '0', file: 'readme.txt', sha256: sha256(fs.readFileSync(path.join(dirA, 'readme.txt'))) },
   ],
 };
@@ -162,6 +189,8 @@ const manifestB = {
   packages: [
     { name: 'beta-pkg', version: '2.3.1', file: 'beta-pkg-2.3.1.tgz', sha256: sha256(fs.readFileSync(path.join(dirB, 'beta-pkg-2.3.1.tgz'))) },
     { name: 'lib-vector', version: '0.9.0', file: 'lib-vector-0.9.0.tgz', sha256: sha256(fs.readFileSync(path.join(dirB, 'lib-vector-0.9.0.tgz'))) },
+    { name: 'common-utils', version: '1.0.0', file: 'common-utils-1.0.0.tgz', sha256: sha256(fs.readFileSync(path.join(dirB, 'common-utils-1.0.0.tgz'))) },
+    { name: 'conflict-pkg', version: '1.0.0', file: 'conflict-pkg-1.0.0.tgz', sha256: sha256(fs.readFileSync(path.join(dirB, 'conflict-pkg-1.0.0.tgz'))) },
     { name: 'readme', version: '0', file: 'readme.txt', sha256: sha256(fs.readFileSync(path.join(dirB, 'readme.txt'))) },
   ],
 };
@@ -183,3 +212,11 @@ for (const dir of [dirA, dirB]) {
     console.log(`  ${path.relative(ROOT, path.join(dir, f))}  ${st.size} bytes`);
   }
 }
+const commonA = sha256(fs.readFileSync(path.join(dirA, 'common-utils-1.0.0.tgz')));
+const commonB = sha256(fs.readFileSync(path.join(dirB, 'common-utils-1.0.0.tgz')));
+console.log(`[fixtures] common-utils digest identical across repos: ${commonA === commonB} (${commonA})`);
+const conflictA = sha256(fs.readFileSync(path.join(dirA, 'conflict-pkg-1.0.0.tgz')));
+const conflictB = sha256(fs.readFileSync(path.join(dirB, 'conflict-pkg-1.0.0.tgz')));
+console.log(`[fixtures] conflict-pkg@1.0.0 digests differ: ${conflictA !== conflictB}`);
+console.log(`[fixtures]   a=${conflictA}`);
+console.log(`[fixtures]   b=${conflictB}`);

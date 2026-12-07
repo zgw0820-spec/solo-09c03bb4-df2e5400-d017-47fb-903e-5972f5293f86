@@ -16,10 +16,22 @@
       "sha256": "b68f6b56c09c3727b48fc33cfb24c5ab599fd50ab2152a61aff135695cd1ab06"
     },
     {
+      "name": "common-utils",
+      "version": "1.0.0",
+      "file": "common-utils-1.0.0.tgz",
+      "sha256": "16c369975f758e5d3484a661011747d828fce5e8b69ddc09eee7783e45214f1e"
+    },
+    {
+      "name": "conflict-pkg",
+      "version": "1.0.0",
+      "file": "conflict-pkg-1.0.0.tgz",
+      "sha256": "526b20b0a4e4453bf387ba3e3ee0f5e5d89186ab21a58e48c775a00aedd35d6b"
+    },
+    {
       "name": "readme",
       "version": "0",
       "file": "readme.txt",
-      "sha256": "12491c5e3262bc22617126f3efde923ddc45e1e7b99e85bcef29d33ed6f18ce9"
+      "sha256": "4a8c24afc3f69c18308ea80da61036d834bcd7e6d81eb954ca13e7fab6a67a53"
     }
   ]
 }

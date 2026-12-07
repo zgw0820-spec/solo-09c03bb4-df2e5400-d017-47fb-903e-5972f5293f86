@@ -17,6 +17,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { config, safeFileName } from './config.js';
 import { ConnectionPool, PoolTimeoutError } from './pool.js';
+import { createRegistryRouter, REGISTRY_PREFIX, requestBaseUrl } from './registry.js';
 
 const certPath = path.join(config.certDir, 'server.crt');
 const keyPath = path.join(config.certDir, 'server.key');
@@ -34,6 +35,15 @@ if (!ca) {
 }
 
 const pool = new ConnectionPool({ ca });
+
+// Shared read-only npm registry aggregating both repos under /registry.
+// Its manifest/tarball reads go through fetchOriginBuffer() -> the same
+// bounded HTTP/2 pool + origin as the original /api/v1/pull API.
+const registryRouter = createRegistryRouter({
+  fetchOriginBuffer,
+  log: (line) => log(line),
+  maxPackageBytes: config.registryMaxPackageBytes,
+});
 
 function log(line) {
   console.log(JSON.stringify({ ts: new Date().toISOString(), component: 'proxy', ...line }));
@@ -71,6 +81,74 @@ function collectStream(stream, maxBytes = 8 * 1024 * 1024) {
       if (!aborted) reject(err);
     });
   });
+}
+
+/**
+ * Collect an origin response body with a hard byte cap (used by the npm
+ * registry's manifest reads and digest-pinned tarball delivery).
+ */
+function collectBounded(stream, maxBytes) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    let settled = false;
+    stream.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        if (!settled) {
+          settled = true;
+          try { stream.destroy(new Error(`origin body exceeds ${maxBytes} bytes`)); } catch { /* noop */ }
+          reject(new Error(`origin body exceeds ${maxBytes} bytes`));
+        }
+        return;
+      }
+      chunks.push(chunk);
+    });
+    stream.on('end', () => {
+      if (!settled) { settled = true; resolve(Buffer.concat(chunks)); }
+    });
+    stream.on('error', (err) => {
+      if (!settled) { settled = true; reject(err); }
+    });
+  });
+}
+
+/**
+ * Fetch one flat file from one repo through the SAME pooled origin-pull path
+ * as the public /api/v1/pull API. Returns the buffered body plus status.
+ * `tooLarge` is reported from the advertised content-length before buffering.
+ */
+async function fetchOriginBuffer(repoKey, file, { maxBytes = config.registryMaxPackageBytes } = {}) {
+  const repo = config.repos[repoKey];
+  if (!repo) throw new Error(`unknown_repo:${repoKey}`);
+  const safe = safeFileName(file);
+  if (!safe) throw new Error(`invalid_file_name:${String(file)}`);
+
+  const meta = { handshakes: 0, connIds: [] };
+  const outcome = await attemptOrigin({ repo, file: safe, fault: false, attempt: 1, meta });
+  const { originReq, status, respHeaders } = outcome;
+
+  const declaredLength = Number(respHeaders['content-length'] || 0);
+  if (declaredLength > maxBytes) {
+    // Drain so the pooled stream slot closes cleanly, but never buffer the body.
+    originReq.resume();
+    await new Promise((resolve) => {
+      const done = () => resolve();
+      originReq.once('end', done);
+      originReq.once('error', done);
+      setTimeout(done, 3000).unref?.();
+    });
+    return {
+      status, headers: respHeaders, body: Buffer.alloc(0), tooLarge: true,
+      contentLength: declaredLength, connId: outcome.entry.id,
+    };
+  }
+
+  const body = await collectBounded(originReq, maxBytes);
+  return {
+    status, headers: respHeaders, body, tooLarge: false,
+    contentLength: body.length, connId: outcome.entry.id, meta,
+  };
 }
 
 class UpstreamAttemptError extends Error {
@@ -295,9 +373,17 @@ async function handlePull(req, res, repoKey, rawFile, url) {
 }
 
 // -- Front HTTP/2 server -----------------------------------------------------
-
+//
+// allowHTTP1 lets the SAME TLS port serve HTTP/2 (curl --http2, the pool's
+// peers, scripts/selftest) and HTTP/1.1 clients — real `npm` uses Node's
+// HTTP/1.1 stack and would otherwise be rejected by an h2-only server. The
+// request handler uses the compatibility req/res API for both.
 const server = http2.createSecureServer(
-  { cert: fs.readFileSync(certPath), key: fs.readFileSync(keyPath) },
+  {
+    cert: fs.readFileSync(certPath),
+    key: fs.readFileSync(keyPath),
+    allowHTTP1: true,
+  },
   (req, res) => {
     handleRequest(req, res).catch((err) => {
       log({ evt: 'handler-fatal', error: err?.stack || err?.message || String(err) });
@@ -337,6 +423,13 @@ async function handleRequest(req, res) {
     return sendJson(res, 200, { ok: true, reset: true, pool: snapshot });
   }
 
+  // Shared read-only npm registry (aggregates both repos under /registry).
+  // The router owns every path under the prefix and always sends a response.
+  if (pathname === REGISTRY_PREFIX || pathname.startsWith(`${REGISTRY_PREFIX}/`)) {
+    await registryRouter(req, res, url);
+    return;
+  }
+
   const pullMatch = method === 'GET'
     && pathname.match(/^\/(?:api\/v1\/)?pull\/([^/]+)\/([^/]+)\/?$/);
   if (pullMatch) {
@@ -354,7 +447,7 @@ async function handleRequest(req, res) {
   if (method === 'GET' && (pathname === '/' || pathname === '/api/v1' || pathname === '/api/v1/')) {
     return sendJson(res, 200, {
       service: 'pkg-pull-http2-proxy',
-      note: 'Read-only HTTP/2 origin-pull API for two internal package repos.',
+      note: 'Read-only HTTP/2 origin-pull API for two internal package repos + a shared read-only npm registry.',
       endpoints: [
         'GET /healthz',
         'GET /api/v1/pool',
@@ -362,7 +455,15 @@ async function handleRequest(req, res) {
         'GET /api/v1/pull/<repo:a|b>/<file>            (raw bytes + x-proxy-* headers)',
         'GET /api/v1/pull/<repo>/<file>?format=json    (JSON metadata + base64 body)',
         'GET /api/v1/pull/<repo>/<file>?fault=421       (inject origin 421 for retry demo)',
+        'GET /registry/index                            (aggregated npm index: merge + conflicts)',
+        'GET /registry/<unscoped-name>                 (npm packument, exact-version install)',
+        'GET /registry/tarball/<repo>/<sha256>/<file>  (repo+digest pinned tarball)',
+        'POST /registry/admin/reindex                  (reload both manifests)',
       ],
+      npmRegistry: {
+        baseUrl: `${requestBaseUrl(req)}${REGISTRY_PREFIX}/`,
+        note: 'Configure build machines with this single registry address; it aggregates repo-a + repo-b.',
+      },
       repos: Object.values(config.repos).map((r) => ({ id: r.id, domain: r.domain })),
     });
   }
